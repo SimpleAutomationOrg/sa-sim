@@ -90,6 +90,7 @@ class MujocoSimulator:
         camera: str | None = None,
         frame_width: int = 640,
         frame_height: int = 480,
+        enable_shadows: bool = False,
     ) -> None:
         # Stores parameters.
         self._model_path = model_path
@@ -149,6 +150,10 @@ class MujocoSimulator:
         self._model.opt.integrator = get_integrator(integrator)
         self._model.opt.solver = mujoco.mjtSolver.mjSOL_CG
 
+        # Disable shadow map allocation when shadows are off (large FPS gain).
+        if not enable_shadows:
+            self._model.vis.quality.shadowsize = 0
+
         self._data = mujoco.MjData(self._model)
 
         logger.info("Joint ID to name: %s", self._joint_id_to_name)
@@ -174,17 +179,18 @@ class MujocoSimulator:
         self._render_enabled = self._render_mode == "window"
 
         self._viewer = None
+        self._viewer_context = None
 
         if self._render_enabled:
-            self._viewer = kmv.viewer.MujocoViewerHandler(
-                handle=kmv.viewer.launch_passive(
-                    self._model,
-                    self._data,
-                    render_width=frame_width,
-                    render_height=frame_height,
-                    ctrl_dt=self._dt,
-                )
+            # Keep the context alive for the viewer's lifetime so handle.d stays valid.
+            self._viewer_context = kmv.viewer.launch_passive(
+                self._model,
+                self._data,
+                render_width=frame_width,
+                render_height=frame_height,
+                ctrl_dt=self._dt,
             )
+            self._viewer = self._viewer_context.__enter__()
 
         if self._camera is not None and self._viewer is not None:
             camera_obj = self._model.camera(self._camera)
@@ -217,32 +223,25 @@ class MujocoSimulator:
         }
         self._next_commands: dict[str, tuple[ActuatorCommand, float]] = {}
 
-    async def step(self) -> None:
-        """Execute one step of the simulation."""
+    def sync_step(self) -> None:
+        """Execute one physics step synchronously (for use from thread executor)."""
         self._sim_time += self._dt
 
-        # Process commands that are ready to be applied
         commands_to_remove = []
         for name, (target_command, application_time) in self._next_commands.items():
             if self._sim_time >= application_time:
                 self._current_commands[name] = target_command
                 commands_to_remove.append(name)
+        for name in commands_to_remove:
+            self._next_commands.pop(name)
 
-        # Remove processed commands
-        if commands_to_remove:
-            for name in commands_to_remove:
-                self._next_commands.pop(name)
-
-        mujoco.mj_forward(self._model, self._data)
-
-        # Sets the ctrl values from the current commands.
         for name, target_command in self._current_commands.items():
             joint_id = self._joint_name_to_id[name]
             actuator_id = self._joint_id_to_actuator_id[joint_id]
             kp = self._joint_name_to_kp[name]
             kd = self._joint_name_to_kd[name]
-            current_position = self._data.joint(name).qpos
-            current_velocity = self._data.joint(name).qvel
+            current_position = float(self._data.joint(name).qpos[0])
+            current_velocity = float(self._data.joint(name).qvel[0])
             target_torque = (
                 kp * (target_command["position"] - current_position)
                 + kd * (target_command["velocity"] - current_velocity)
@@ -250,22 +249,21 @@ class MujocoSimulator:
             )
             if (max_torque := self._joint_name_to_max_torque.get(name)) is not None:
                 target_torque = np.clip(target_torque, -max_torque, max_torque)
-            logger.debug("Setting ctrl for actuator %s to %f", actuator_id, target_torque)
             self._data.ctrl[actuator_id] = target_torque
 
-        # Step physics - allow other coroutines to run during computation
-
-        # for some reason running forward before step makes it more stable.
-        # It possibly computes some values that are needed for the step.
         mujoco.mj_forward(self._model, self._data)
         mujoco.mj_step(self._model, self._data)
 
-        return self._data
+    async def step(self) -> None:
+        """Execute one step (async wrapper; server uses sync_step in executor)."""
+        self.sync_step()
 
     async def render(self) -> None:
         """Render the simulation asynchronously."""
-        if self._render_enabled:
-            assert self._viewer is not None
+        if self._render_enabled and self._viewer is not None:
+            # Viewer thread may have exited (e.g. window closed); handle.d becomes None.
+            if self._viewer.handle.d is None:
+                return
             for marker in self._markers.values():
                 self._viewer._markers.append(marker)
 
@@ -299,10 +297,10 @@ class MujocoSimulator:
         joint_data = self._data.joint(joint_name)
 
         return ActuatorState(
-            position=float(joint_data.qpos)
+            position=float(joint_data.qpos[0])
             + self._joint_name_to_pos_delta[joint_name]
             + random.uniform(-self._joint_pos_noise, self._joint_pos_noise),
-            velocity=float(joint_data.qvel) + random.uniform(-self._joint_vel_noise, self._joint_vel_noise),
+            velocity=float(joint_data.qvel[0]) + random.uniform(-self._joint_vel_noise, self._joint_vel_noise),
         )
 
     async def command_actuators(self, commands: dict[int, ActuatorCommand]) -> None:
@@ -392,7 +390,14 @@ class MujocoSimulator:
 
     async def close(self) -> None:
         """Clean up simulation resources."""
-        if self._viewer is not None:
+        if self._viewer_context is not None:
+            try:
+                self._viewer_context.__exit__(None, None, None)
+            except Exception as e:
+                logger.error("Error closing viewer: %s", e)
+            self._viewer_context = None
+            self._viewer = None
+        elif self._viewer is not None:
             try:
                 self._viewer.close()
             except Exception as e:

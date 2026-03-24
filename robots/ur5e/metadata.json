@@ -1,0 +1,90 @@
+{
+  "joint_name_to_metadata": {
+    "shoulder_pan_joint": {
+      "id": 1,
+      "kp": "2000",
+      "kd": "400",
+      "armature": null,
+      "friction": null,
+      "offset": null,
+      "flipped": null,
+      "actuator_type": "ur5e_shoulder",
+      "nn_id": 0,
+      "soft_torque_limit": "150",
+      "min_angle_deg": "-360",
+      "max_angle_deg": "360"
+    },
+    "shoulder_lift_joint": {
+      "id": 2,
+      "kp": "2000",
+      "kd": "400",
+      "armature": null,
+      "friction": null,
+      "offset": null,
+      "flipped": null,
+      "actuator_type": "ur5e_shoulder",
+      "nn_id": 1,
+      "soft_torque_limit": "150",
+      "min_angle_deg": "-360",
+      "max_angle_deg": "360"
+    },
+    "elbow_joint": {
+      "id": 3,
+      "kp": "2000",
+      "kd": "400",
+      "armature": null,
+      "friction": null,
+      "offset": null,
+      "flipped": null,
+      "actuator_type": "ur5e_elbow",
+      "nn_id": 2,
+      "soft_torque_limit": "150",
+      "min_angle_deg": "-180",
+      "max_angle_deg": "180"
+    },
+    "wrist_1_joint": {
+      "id": 4,
+      "kp": "500",
+      "kd": "100",
+      "armature": null,
+      "friction": null,
+      "offset": null,
+      "flipped": null,
+      "actuator_type": "ur5e_wrist",
+      "nn_id": 3,
+      "soft_torque_limit": "28",
+      "min_angle_deg": "-360",
+      "max_angle_deg": "360"
+    },
+    "wrist_2_joint": {
+      "id": 5,
+      "kp": "500",
+      "kd": "100",
+      "armature": null,
+      "friction": null,
+      "offset": null,
+      "flipped": null,
+      "actuator_type": "ur5e_wrist",
+      "nn_id": 4,
+      "soft_torque_limit": "28",
+      "min_angle_deg": "-360",
+      "max_angle_deg": "360"
+    },
+    "wrist_3_joint": {
+      "id": 6,
+      "kp": "500",
+      "kd": "100",
+      "armature": null,
+      "friction": null,
+      "offset": null,
+      "flipped": null,
+      "actuator_type": "ur5e_wrist",
+      "nn_id": 5,
+      "soft_torque_limit": "28",
+      "min_angle_deg": "-360",
+      "max_angle_deg": "360"
+    }
+  },
+  "actuator_type_to_metadata": null,
+  "control_frequency": "100"
+}

@@ -24,6 +24,15 @@ from kos_sim.services import ActuatorService, IMUService, ProcessManagerService,
 from kos_sim.simulator import MujocoSimulator
 from kos_sim.video_recorder import VideoRecorder
 
+# Interval for FPS logging (seconds).
+FPS_LOG_INTERVAL = 2.0
+
+
+def _run_n_physics_steps(simulator: MujocoSimulator, n: int) -> None:
+    """Run n physics steps synchronously (for use from thread executor)."""
+    for _ in range(n):
+        simulator.sync_step()
+
 
 @dataclass
 class SimulationRandomizationConfig:
@@ -38,10 +47,15 @@ class SimulationRandomizationConfig:
 class RenderingConfig:
     render: bool = True
     render_frequency: float = 1
+    """Target render rate as fraction of control steps (legacy). Ignored when render_max_fps is set."""
+    render_max_fps: float = 60.0
+    """Cap on viewer updates per second to reduce GPU load. 0 = no cap (use render_frequency only)."""
     video_output_dir: str | Path | None = None
     frame_width: int = 640
     frame_height: int = 480
     camera: str | None = None
+    enable_shadows: bool = False
+    """Enable OpenGL shadow rendering (costly; disable for much higher FPS)."""
 
 
 @dataclass
@@ -87,6 +101,7 @@ class SimulationServer:
             camera=config.rendering.camera,
             frame_width=config.rendering.frame_width,
             frame_height=config.rendering.frame_height,
+            enable_shadows=config.rendering.enable_shadows,
         )
         self.host = config.host
         self.port = config.port
@@ -95,6 +110,8 @@ class SimulationServer:
         self._server = None
         self._step_lock = asyncio.Semaphore(1)
         self._render_decimation = int(1.0 / config.rendering.render_frequency)
+        self._render_max_fps = config.rendering.render_max_fps
+        self._physics_executor = futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="physics")
 
         # Initialize video recorder if needed
         self.video_recorder = None
@@ -136,33 +153,60 @@ class SimulationServer:
         start_time = time.time()
         num_renders = 0
         num_steps = 0
+        last_fps_log_time = start_time
+        last_render_time = 0.0
+
+        loop = asyncio.get_event_loop()
 
         try:
             while not self._stop_event.is_set():
                 while self.simulator._sim_time < time.time():
-                    # Run one control loop.
+                    # Run physics in a thread so the event loop stays responsive.
                     async with self._step_lock:
-                        for _ in range(self.simulator._sim_decimation):
-                            await self.simulator.step()
+                        await loop.run_in_executor(
+                            self._physics_executor,
+                            _run_n_physics_steps,
+                            self.simulator,
+                            self.simulator._sim_decimation,
+                        )
                     await asyncio.sleep(self._sleep_time)
 
+                current_time = time.time()
+                # Cap render rate to avoid pegging the GPU (e.g. 60 FPS instead of 100).
                 if num_steps % self._render_decimation == 0:
-                    await self.simulator.render()
-                    num_renders += 1
+                    if self._render_max_fps <= 0 or (current_time - last_render_time) >= (
+                        1.0 / self._render_max_fps
+                    ):
+                        await self.simulator.render()
+                        num_renders += 1
+                        last_render_time = current_time
 
                 if self.video_recorder is not None and self.video_recorder.is_recording:
                     await self.video_recorder.capture_frame()
 
                 # Sleep until the next control update.
-                current_time = time.time()
                 if current_time < self.simulator._sim_time:
                     await asyncio.sleep(self.simulator._sim_time - current_time)
                 num_steps += 1
-                logger.debug(
-                    "Simulation time: %f, rendering frequency: %f",
-                    self.simulator._sim_time,
-                    num_renders / (time.time() - start_time),
-                )
+
+                # Periodic FPS log at INFO.
+                if current_time - last_fps_log_time >= FPS_LOG_INTERVAL:
+                    elapsed = current_time - start_time
+                    render_fps = num_renders / elapsed if elapsed > 0 else 0.0
+                    sim_fps = num_steps / elapsed if elapsed > 0 else 0.0
+                    logger.info(
+                        "FPS: render=%.1f sim_ticks=%.1f (sim_time=%.2fs)",
+                        render_fps,
+                        sim_fps,
+                        self.simulator._sim_time,
+                    )
+                    last_fps_log_time = current_time
+                else:
+                    logger.debug(
+                        "Simulation time: %f, rendering frequency: %f",
+                        self.simulator._sim_time,
+                        num_renders / (time.time() - start_time),
+                    )
 
         except Exception as e:
             logger.error("Simulation loop failed: %s", e)
@@ -189,6 +233,7 @@ class SimulationServer:
             self.video_recorder.stop_recording()
         if self._server is not None:
             await self._server.stop(0)
+        self._physics_executor.shutdown(wait=True)
         await self.simulator.close()
 
 
@@ -263,6 +308,12 @@ async def run_server() -> None:
     parser.add_argument("--no-gravity", action="store_true", help="Disable gravity")
     parser.add_argument("--no-render", action="store_true", help="Disable rendering")
     parser.add_argument("--render-frequency", type=float, default=1, help="Render frequency (Hz)")
+    parser.add_argument(
+        "--render-max-fps",
+        type=float,
+        default=60.0,
+        help="Cap viewer updates per second to reduce GPU load (default 60). 0 = no cap.",
+    )
     parser.add_argument("--suspended", action="store_true", help="Suspended simulation")
     parser.add_argument("--command-delay-min", type=float, default=0.0, help="Minimum command delay")
     parser.add_argument("--command-delay-max", type=float, default=0.0, help="Maximum command delay")
@@ -276,6 +327,11 @@ async def run_server() -> None:
     parser.add_argument("--video-output-dir", type=str, default="videos", help="Directory to save videos")
     parser.add_argument("--frame-width", type=int, default=640, help="Frame width")
     parser.add_argument("--frame-height", type=int, default=480, help="Frame height")
+    parser.add_argument(
+        "--enable-shadows",
+        action="store_true",
+        help="Enable OpenGL shadow rendering (costly; off by default for higher FPS)",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Don't use cached metadata")
 
     args = parser.parse_args()
@@ -289,6 +345,7 @@ async def run_server() -> None:
     gravity = not args.no_gravity
     render = not args.no_render
     render_frequency = args.render_frequency
+    render_max_fps = args.render_max_fps
     suspended = args.suspended
     start_height = args.start_height
     command_delay_min = args.command_delay_min
@@ -300,6 +357,7 @@ async def run_server() -> None:
     camera = args.camera
     frame_width = args.frame_width
     frame_height = args.frame_height
+    enable_shadows = args.enable_shadows
     no_cache = args.no_cache
 
     video_output_dir = args.video_output_dir if not render else None
@@ -310,6 +368,7 @@ async def run_server() -> None:
     logger.info("Gravity: %s", gravity)
     logger.info("Render: %s", render)
     logger.info("Render frequency: %f", render_frequency)
+    logger.info("Render max FPS: %s", render_max_fps if render_max_fps > 0 else "no cap")
     logger.info("Suspended: %s", suspended)
     logger.info("Start height: %f", start_height)
     logger.info("Command delay min: %f", command_delay_min)
@@ -330,10 +389,12 @@ async def run_server() -> None:
     rendering = RenderingConfig(
         render=render,
         render_frequency=render_frequency,
+        render_max_fps=render_max_fps,
         video_output_dir=video_output_dir,
         frame_width=frame_width,
         frame_height=frame_height,
         camera=camera,
+        enable_shadows=enable_shadows,
     )
 
     physics = PhysicsConfig(
